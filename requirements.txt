@@ -1,0 +1,15 @@
+# PyTorch 請依自己的 CUDA 版本安裝，例如：
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+torch
+torchvision
+transformers
+open_clip_torch
+numpy
+pillow
+fastapi
+uvicorn[standard]
+python-multipart
+requests
+beautifulsoup4
+lxml
+pytest

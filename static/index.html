@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>台灣小吃探索 · Taiwanese Street Food Explorer</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="lantern" aria-hidden="true"></span>
+    <div>
+      <h1>台灣小吃探索</h1>
+      <p class="sub">Taiwanese Street Food Explorer — 文字、照片、食材與營養的多模態食譜搜尋</p>
+    </div>
+  </div>
+  <div class="stats" id="stats"></div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button role="tab" data-view="search" aria-selected="true">搜尋</button>
+  <button role="tab" data-view="fridge" aria-selected="false">冰箱食材推薦</button>
+  <button role="tab" data-view="browse" aria-selected="false">瀏覽小吃</button>
+  <button role="tab" data-view="about" aria-selected="false">系統說明與評估</button>
+</nav>
+
+<main>
+<!-- ───────────── 搜尋 ───────────── -->
+<section id="view-search" class="view">
+  <form id="search-form" class="panel query">
+    <div class="q-grid">
+      <div class="q-text">
+        <label for="q">用文字描述你想找的料理</label>
+        <textarea id="q" rows="3" placeholder="例：外皮酥脆、裡面有蚵仔和雞蛋的台灣小吃；或「兩人份、有海鮮、30 分鐘內完成」"></textarea>
+      </div>
+      <div class="q-image">
+        <label>或上傳一張料理照片</label>
+        <div id="drop" class="drop" tabindex="0" role="button" aria-label="選擇或拖放圖片">
+          <input type="file" id="file" accept="image/*" hidden>
+          <div class="drop-hint" id="drop-hint">點一下選擇、拖放或直接貼上圖片</div>
+          <img id="preview" alt="查詢圖片預覽" hidden>
+          <button type="button" id="clear-img" class="x" hidden aria-label="移除圖片">×</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="alpha-row" id="alpha-row" hidden>
+      <span>照片為主</span>
+      <input type="range" id="alpha" min="0" max="1" step="0.05" value="0.5" aria-label="文字與照片的比重">
+      <span>文字為主</span>
+      <output id="alpha-out">文字 50%・照片 50%</output>
+    </div>
+
+    <div class="actions">
+      <button type="submit" class="primary" id="go">搜尋</button>
+      <button type="button" id="reset" class="ghost">清除</button>
+      <span class="mode" id="mode"></span>
+    </div>
+
+    <div class="examples">
+      <span class="ex-label">試試看：</span>
+      <div id="examples"></div>
+    </div>
+
+    <details class="adv">
+      <summary>進階篩選與融合設定</summary>
+      <div class="adv-grid">
+        <label>類別
+          <select id="f-category"><option value="">不限</option></select>
+        </label>
+        <label>每人份熱量上限（kcal）
+          <input type="number" id="f-kcal" min="0" step="50" placeholder="不限">
+        </label>
+        <label>製作時間上限（分鐘）
+          <input type="number" id="f-time" min="0" step="5" placeholder="不限">
+        </label>
+        <label>份量（人份）
+          <input type="number" id="f-serv" min="1" max="20" placeholder="不限">
+        </label>
+        <label>一定要有的食材（逗號分隔）
+          <input type="text" id="f-inc" placeholder="例：雞蛋, 蝦">
+        </label>
+        <label>不要的食材（逗號分隔）
+          <input type="text" id="f-exc" placeholder="例：香菜, 花生">
+        </label>
+        <div class="checks">
+          <label><input type="checkbox" id="f-seafood"> 含海鮮</label>
+          <label><input type="checkbox" id="f-veg"> 素食（可蛋奶）</label>
+          <label><input type="checkbox" id="f-mild"> 不辣</label>
+          <label><input type="checkbox" id="f-auto" checked> 自動從文字解析條件</label>
+        </div>
+        <label>分數融合方式
+          <select id="f-fusion">
+            <option value="zscore">z-score 加權（預設）</option>
+            <option value="rrf">RRF 倒數排名融合</option>
+          </select>
+        </label>
+      </div>
+      <div class="weights" id="weights"></div>
+    </details>
+  </form>
+
+  <div id="search-status" class="status" aria-live="polite"></div>
+  <div id="parsed" class="parsed"></div>
+  <div id="identify" class="identify"></div>
+  <div id="legend" class="legend"></div>
+  <div id="results" class="grid"></div>
+</section>
+
+<!-- ───────────── 冰箱 ───────────── -->
+<section id="view-fridge" class="view" hidden>
+  <form id="fridge-form" class="panel">
+    <label for="fridge-input">輸入冰箱裡有的食材（Enter 或逗號加入）</label>
+    <div class="chip-input" id="fridge-box">
+      <span id="fridge-chips"></span>
+      <input type="text" id="fridge-input" placeholder="例：雞蛋、高麗菜、豬絞肉" autocomplete="off">
+    </div>
+    <div class="suggest"><span class="ex-label">常見食材：</span><span id="fridge-suggest"></span></div>
+    <div class="actions">
+      <button type="submit" class="primary">推薦可以做的料理</button>
+      <button type="button" class="ghost" id="fridge-reset">清除</button>
+    </div>
+    <p class="hint">調味料、油、糖、蔥薑蒜與粉類視為常備品，不列入比對。</p>
+  </form>
+  <div id="fridge-status" class="status" aria-live="polite"></div>
+  <div id="fridge-results" class="grid"></div>
+</section>
+
+<!-- ───────────── 瀏覽 ───────────── -->
+<section id="view-browse" class="view" hidden>
+  <div class="panel">
+    <div class="cat-row" id="browse-cats"></div>
+    <div class="dish-row" id="browse-dishes"></div>
+  </div>
+  <div id="browse-status" class="status"></div>
+  <div id="browse-results" class="grid"></div>
+</section>
+
+<!-- ───────────── 說明 ───────────── -->
+<section id="view-about" class="view" hidden>
+  <div class="panel prose" id="about"></div>
+  <div class="panel prose" id="eval"></div>
+</section>
+</main>
+
+<dialog id="modal" aria-labelledby="m-title">
+  <button class="x close" id="modal-close" aria-label="關閉">×</button>
+  <div id="modal-body"></div>
+</dialog>
+
+<footer>
+  食譜資料來源：愛料理 iCook 公開食譜（各篇保留原作者與連結）；營養成分：衛福部食藥署食品營養成分資料庫。
+  熱量與營養為依食材份量自動估算，僅供參考。課程專案用途。
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>
