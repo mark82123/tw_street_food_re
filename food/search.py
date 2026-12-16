@@ -23,17 +23,22 @@ from collections import Counter
 import numpy as np
 
 from . import config, nlq, nutrition
-from .dishes import DISH_ALIASES, DISH_CATEGORY, DISH_NAMES
+from .dishes import DISH_CATEGORY
 from .embed import ClipEncoder, emb_dir
 from .ingredients import family
+from .preprocess import EQUIPMENT
 
 CHANNEL_LABEL = {
     "t2i": "文字↔照片（CLIP 跨模態）", "t2t": "文字↔食譜文字（CLIP）", "lex": "關鍵字（BM25）",
     "i2i": "照片↔照片（CLIP）", "i2t": "照片↔食譜文字（CLIP 跨模態）", "ing": "指定食材相符",
+    "have": "手邊食材用得上",
 }
 # 文字三通道的權重來自 evaluate.py 的 dev/test 格點搜尋（表 I）；照片兩通道等權重（表 C）
-DEFAULT_WEIGHTS = {"t2i": 1.5, "t2t": 2.0, "lex": 0.75, "i2i": 1.0, "i2t": 1.0, "ing": 0.6}
+DEFAULT_WEIGHTS = {"t2i": 1.5, "t2t": 2.0, "lex": 0.75, "i2i": 1.0, "i2t": 1.0, "ing": 0.6, "have": 2.0}
 STAPLE_KINDS = {"spice", "sauce", "oil", "sugar", "water", "aromatic", "aromatic_fried", "starch"}
+METHODS = ["炸", "煎", "炒", "蒸", "滷", "烤", "湯", "涼拌／冰"]
+# 「我的廚具做得出來嗎」：左邊的廚具可以用右邊的代替
+EQUIP_SUBSTITUTE = {"蒸籠／蒸鍋": {"電鍋"}, "湯鍋": {"壓力鍋"}}
 
 # ───────────────────────── BM25（字元 n-gram） ─────────────────────────
 
@@ -106,7 +111,8 @@ def _merge_terms(terms: list[str]) -> list[str]:
 # ───────────────────────── 引擎 ─────────────────────────
 
 class Engine:
-    def __init__(self, model: str | None = None, load_encoder: bool = True):
+    def __init__(self, model: str | None = None, load_encoder: bool = True, encoder: ClipEncoder | None = None):
+        """encoder：沿用已經載入的模型（資料庫更新後重建引擎時，不必再載一次模型）。"""
         self.model_name = model or config.CLIP_MODEL
         self.recipes: list[dict] = json.loads(config.RECIPES.read_text(encoding="utf-8"))
         d = emb_dir(self.model_name)
@@ -125,8 +131,12 @@ class Engine:
             r["_core_families"] = {family(c) for c in r["ingredients"] if kinds.get(c) not in STAPLE_KINDS}
             r["_kinds"] = kinds
         self.bm25 = BM25([self._doc_text(r) for r in self.recipes])
-        self._encoder: ClipEncoder | None = None
+        self._encoder: ClipEncoder | None = encoder
         self._dish_emb = None
+        self._dish_names: list[str] = []
+        # 只有篩選條件、沒有可排序的分數時用的順序：打散，讓前幾筆不會全是同一種料理
+        self._shuffle = np.array([int.from_bytes(r["id"].encode()[-4:].rjust(4, b"0"), "big") * 2654435761 % 4294967296
+                                  for r in self.recipes], dtype=np.float64)
         self.fdb = fdb
         if load_encoder:
             _ = self.encoder
@@ -197,6 +207,18 @@ class Engine:
             ok.append("烹調法：" + "、".join(sorted(set(f["methods"]) & set(tags["methods"]))))
         if f.get("exclude_methods") and set(f["exclude_methods"]) & set(tags["methods"]):
             return False, ok
+        eq = set(tags.get("equipment", []))
+        if f.get("equipment"):
+            if not set(f["equipment"]) & eq:
+                return False, ok
+            ok.append("用到：" + "、".join(e for e in f["equipment"] if e in eq))
+        if f.get("exclude_equipment") and set(f["exclude_equipment"]) & eq:
+            return False, ok
+        if f.get("owned_equipment"):
+            own = set(f["owned_equipment"])
+            if any(e not in own and not (EQUIP_SUBSTITUTE.get(e, set()) & own) for e in eq):
+                return False, ok
+            ok.append("你的廚具就能做（" + ("、".join(sorted(eq)) if eq else "不需要特別的廚具") + "）")
         if f.get("meats"):
             if not set(f["meats"]) & set(tags["meats"]):
                 return False, ok
@@ -239,6 +261,19 @@ class Engine:
             if key in (filters or {}):
                 f[key] = [m["canon"] for m in (nutrition.match_ingredient(x) for x in filters[key]) if m]
         f.pop("prefer_ingredients", None)
+        for key in ("methods", "equipment", "owned_equipment", "exclude_equipment", "categories"):
+            # 文字解析出來的和介面勾選的同一個維度：取聯集（都是「其中之一」的語意）
+            both = list(dict.fromkeys(list(parsed["filters"].get(key, [])) + list((filters or {}).get(key) or [])))
+            if both:
+                f[key] = both
+        have = list(parsed.get("have", []))
+        unknown_have = []
+        for name in f.pop("have_ingredients", None) or []:
+            m = nutrition.match_ingredient(str(name))
+            (have.append(m["canon"]) if m else unknown_have.append(str(name)))
+        have = list(dict.fromkeys(have))
+        have_fam = {family(c) for c in have}
+        want = [c for c in want if c not in have_fam]
 
         raw: dict[str, np.ndarray] = {}
         lex_hits: dict[int, list[str]] = {}
@@ -251,6 +286,15 @@ class Engine:
                 wf = [family(c) for c in want]
                 raw["ing"] = np.array([sum(1 for x in wf if x in r["_families"]) / len(wf) for r in self.recipes],
                                       dtype=np.float32)
+        have_info: dict[int, tuple[list[str], list[str], float]] = {}
+        if have_fam:
+            hs = np.zeros(self.n, dtype=np.float32)
+            for i, r in enumerate(self.recipes):
+                got = self._have_score(r, have_fam)
+                if got:
+                    hs[i] = got[0]
+                    have_info[i] = got[1:]
+            raw["have"] = hs
         if image is not None or q_img_emb is not None:
             qi = q_img_emb if q_img_emb is not None else self.encoder.encode_images([image])[0]
             raw["i2i"] = self.img @ qi
@@ -258,7 +302,7 @@ class Engine:
         if channels:
             raw = {c: v for c, v in raw.items() if c in channels}
 
-        text_ch = [c for c in ("t2i", "t2t", "lex", "ing") if c in raw]
+        text_ch = [c for c in ("t2i", "t2t", "lex", "ing", "have") if c in raw]
         img_ch = [c for c in ("i2i", "i2t") if c in raw]
         if text_ch and img_ch:
             side = {**{c: alpha for c in text_ch}, **{c: 1 - alpha for c in img_ch}}
@@ -272,7 +316,7 @@ class Engine:
             rk = np.empty(self.n, dtype=np.int32)
             rk[order] = np.arange(1, self.n + 1)
             ranks[c] = rk
-            if c in ("lex", "ing") and float(s.max()) <= 0:
+            if c in ("lex", "ing", "have") and float(s.max()) <= 0:
                 contrib[c] = np.zeros(self.n, dtype=np.float32)
                 continue
             if fusion == "rrf":
@@ -283,7 +327,7 @@ class Engine:
             wsum = sum(side[c] * w[c] for c in contrib) or 1.0
             total = sum(contrib.values()) / wsum
         else:
-            total = np.zeros(self.n, dtype=np.float32)                 # 只有篩選條件：依原順序列出
+            total = (-self._shuffle / 4294967296).astype(np.float32)   # 只有篩選條件：打散順序
 
         mask = np.ones(self.n, dtype=bool)
         cond: dict[int, list[str]] = {}
@@ -293,8 +337,10 @@ class Engine:
                 mask[i] = ok
                 if ok and why:
                     cond[i] = why
+        if have_fam:                                                   # 至少要用得上一樣手邊的主要食材
+            mask &= np.isin(np.arange(self.n), list(have_info))
         relaxed = False
-        if f and not mask.any():                                       # 條件太嚴：放寬並告知
+        if (f or have_fam) and not mask.any():                                       # 條件太嚴：放寬並告知
             mask[:] = True
             cond = {}
             relaxed = True
@@ -321,11 +367,15 @@ class Engine:
                 "matched_ingredients": matched, "missing_ingredients": [c for c in want if c not in matched],
                 "matched_terms": _merge_terms(lex_hits.get(int(i), [])),
                 "conditions": cond.get(int(i), []),
-                "reasons": self._reasons(r, raw, ranks, i, matched, lex_hits.get(int(i), []), cond.get(int(i), [])),
+                "have": have_info.get(int(i), ([], [], 0.0))[0], "missing": have_info.get(int(i), ([], [], 0.0))[1],
+                "reasons": ([f"主要食材 {len(have_info[int(i)][0]) + len(have_info[int(i)][1])} 種中你已有 "
+                             f"{len(have_info[int(i)][0])} 種（{have_info[int(i)][2]:.0%}）"] if int(i) in have_info else []) + self._reasons(r, raw, ranks, i, matched, lex_hits.get(int(i), []), cond.get(int(i), [])),
             })
         return {
             "query": {"text": text, "has_image": "i2i" in raw or "i2t" in raw, "alpha": alpha, "fusion": fusion},
-            "parsed": {"filters": f, "notes": parsed["notes"], "ingredients": want, "content": content},
+            "parsed": {"filters": f, "notes": parsed["notes"], "ingredients": want, "content": content,
+                       "have": have, "unknown_have": unknown_have},
+            "scored": bool(contrib),
             "relaxed": relaxed, "n_candidates": int(mask.sum()), "n_total": self.n, "results": results,
         }
 
@@ -398,13 +448,27 @@ class Engine:
         tot = sum(votes.values()) or 1.0
         knn = [{"dish": d, "share": round(v / tot, 3)} for d, v in votes.most_common(5)]
         if self._dish_emb is None:
-            self._dish_emb = self.encoder.encode_texts([f"一道台灣小吃：{d}" for d in DISH_NAMES])
+            self._dish_names = sorted({r["dish"] for r in self.recipes})      # 只比資料庫裡真的有食譜的料理
+            self._dish_emb = self.encoder.encode_texts([f"一道台灣料理：{d}" for d in self._dish_names])
         z = self._dish_emb @ qi
         p = np.exp(100 * (z - z.max()))
         p /= p.sum()
-        zs = [{"dish": DISH_NAMES[j], "prob": round(float(p[j]), 3), "cosine": round(float(z[j]), 3)}
+        zs = [{"dish": self._dish_names[j], "prob": round(float(p[j]), 3), "cosine": round(float(z[j]), 3)}
               for j in np.argsort(-z)[:5]]
         return {"knn": knn, "zero_shot": zs}
+
+    @staticmethod
+    def _have_score(r: dict, hf: set[str]) -> tuple[float, list[str], list[str], float] | None:
+        """手邊食材 hf 對這篇食譜的適合度：(分數, 已有, 還缺, 涵蓋率)；一樣主要食材都用不上則回傳 None。"""
+        core = r["_core_families"]
+        hit = core & hf
+        if not hit:
+            return None
+        miss = core - hf
+        coverage = len(hit) / len(core)
+        # 用掉越多手邊的食材、缺的越少越好
+        score = coverage * 0.6 + (len(hit) / max(1, len(hf))) * 0.4 - 0.03 * len(miss)
+        return score, sorted(hit), sorted(miss), coverage
 
     # ── 加分項 3：冰箱食材推薦 ──
     def fridge(self, items: list[str], k: int = 12, filters: dict | None = None) -> dict:
@@ -420,17 +484,9 @@ class Engine:
                 ok, _ = self._passes(r, filters)
                 if not ok:
                     continue
-            core = r["_core_families"]
-            if not core:
-                continue
-            hit = core & hf
-            if not hit:
-                continue
-            miss = core - hf
-            coverage = len(hit) / len(core)
-            # 用掉越多冰箱食材、缺的越少越好
-            score = coverage * 0.6 + (len(hit) / max(1, len(hf))) * 0.4 - 0.03 * len(miss)
-            rows.append((score, i, sorted(hit), sorted(miss), coverage))
+            got = self._have_score(r, hf)
+            if got:
+                rows.append((got[0], i, got[1], got[2], got[3]))
         rows.sort(key=lambda x: -x[0])
         out = []
         for score, i, hit, miss, cov in rows[:k]:
@@ -446,12 +502,15 @@ class Engine:
         cats = Counter(r["category"] for r in self.recipes)
         dishes = Counter(r["dish"] for r in self.recipes)
         ing = Counter(f for r in self.recipes for f in r["_core_families"])
+        meth = Counter(m for r in self.recipes for m in r["tags"]["methods"])
+        equip = Counter(e for r in self.recipes for e in r["tags"].get("equipment", []))
         return {"n_recipes": self.n, "model": self.model_name, "dim": int(self.img.shape[1]),
                 "categories": [{"name": c, "count": n} for c, n in cats.most_common()],
                 "dishes": [{"name": d, "category": DISH_CATEGORY.get(d, ""), "count": n}
                            for d, n in sorted(dishes.items(), key=lambda x: -x[1])],
                 "top_ingredients": [i for i, _ in ing.most_common(60)],
-                "methods": ["炸", "煎", "炒", "蒸", "滷", "烤", "湯", "涼拌／冰"],
+                "methods": [{"name": m, "count": meth[m]} for m in METHODS],
+                "equipment": [{"name": e, "count": equip[e]} for e in EQUIPMENT],
                 "samples": self._samples()}
 
     def _samples(self) -> dict:

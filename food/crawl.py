@@ -25,7 +25,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from . import config
-from .dishes import DISHES
+from .dishes import DISH_ALIASES, DISHES
 
 BASE = "https://icook.tw"
 _session = requests.Session()
@@ -33,6 +33,7 @@ _session.headers["User-Agent"] = config.USER_AGENT
 _session.headers["Accept-Language"] = "zh-TW,zh;q=0.9"
 _last_request = 0.0
 _robots: urllib.robotparser.RobotFileParser | None = None
+_robots_at = 0.0
 
 
 def _polite_get(url: str, binary: bool = False):
@@ -56,17 +57,23 @@ def _polite_get(url: str, binary: bool = False):
 
 
 def allowed(url: str) -> bool:
-    global _robots
-    if _robots is None:
-        _robots = urllib.robotparser.RobotFileParser()
-        txt = _polite_get(BASE + "/robots.txt") or ""
-        _robots.parse(txt.splitlines())
+    global _robots, _robots_at
+    if _robots is None or time.time() - _robots_at > 86400:     # 長時間執行的伺服器：每天重讀一次
+        txt = _polite_get(BASE + "/robots.txt")
+        if txt is None:
+            if _robots is None:
+                return False                                    # 讀不到 robots.txt 就不抓
+        else:
+            _robots = urllib.robotparser.RobotFileParser()
+            _robots.parse(txt.splitlines())
+        _robots_at = time.time()
     return _robots.can_fetch(config.USER_AGENT, url)
 
 
-def fetch_cached(url: str, cache_name: str) -> str | None:
+def fetch_cached(url: str, cache_name: str, max_age_days: float | None = None) -> str | None:
+    """max_age_days：快取超過這個天數就重新抓（搜尋結果頁用；食譜頁不設，抓過就不再請求）。"""
     path = config.RAW_HTML / cache_name
-    if path.exists():
+    if path.exists() and (max_age_days is None or time.time() - path.stat().st_mtime < max_age_days * 86400):
         return path.read_text(encoding="utf-8")
     if not allowed(url):
         print(f"  robots.txt 不允許：{url}", file=sys.stderr)
@@ -210,37 +217,64 @@ def download_image(url: str, rid: str) -> bool:
 
 # ───────────────────────── 主流程 ─────────────────────────
 
-def crawl(dishes, per_dish: int, max_pages: int = 3):
-    config.DATA.mkdir(parents=True, exist_ok=True)
+def owner_of(title: str) -> str | None:
+    """標題屬於哪一種料理：取標題中出現的最長料理名（「炸雞翅」歸炸雞翅，不歸炸雞）。"""
+    best, owner = 0, None
+    for dish, names in DISH_ALIASES.items():
+        for n in names:
+            if len(n) > best and n in title:
+                best, owner = len(n), dish
+    return owner
+
+
+def load_raw() -> dict[str, dict]:
     done: dict[str, dict] = {}
     if config.RAW_RECIPES.exists():
         for line in config.RAW_RECIPES.read_text(encoding="utf-8").split("\n"):
             if line.strip():
                 r = json.loads(line)
                 done[r["id"]] = r
+    return done
+
+
+def crawl(dishes, per_dish: int, max_pages: int = 3, max_new: int | None = None,
+          search_ttl_days: float | None = None, log=print, stop=None) -> list[dict]:
+    """回傳這次新增的食譜。max_new：這次最多新增幾篇；stop：可呼叫物件，回傳 True 時提早結束。"""
+    config.DATA.mkdir(parents=True, exist_ok=True)
+    done = load_raw()
+    count: dict[str, int] = {}
+    for r in done.values():
+        count[r["dish"]] = count.get(r["dish"], 0) + 1
+    added: list[dict] = []
     out = config.RAW_RECIPES.open("a", encoding="utf-8")
 
+    def full() -> bool:
+        return (max_new is not None and len(added) >= max_new) or bool(stop and stop())
+
     for name, category, aliases in dishes:
-        names = [name] + aliases
-        have = sum(1 for r in done.values() if r["dish"] == name)
-        print(f"[{name}] 已有 {have} 篇", flush=True)
+        if full():
+            break
+        have = count.get(name, 0)
+        if have >= per_dish:
+            continue
+        log(f"[{name}] 已有 {have} 篇")
         for page in range(1, max_pages + 1):
-            if have >= per_dish:
+            if have >= per_dish or full():
                 break
             q = urllib.parse.quote(name)
             url = f"{BASE}/search/{q}/" + (f"?page={page}" if page > 1 else "")
-            html = fetch_cached(url, f"search_{name}_{page}.html")
+            html = fetch_cached(url, f"search_{name}_{page}.html", search_ttl_days)
             if not html:
                 break
             cands = parse_search(html)
             if not cands:
                 break
             for c in cands:
-                if have >= per_dish:
+                if have >= per_dish or full():
                     break
                 if c["id"] in done:
                     continue
-                if not any(n in c["name"] for n in names):      # 標題需含料理名，確保標籤乾淨
+                if owner_of(c["name"]) != name:                 # 標題需含料理名，確保標籤乾淨
                     continue
                 rhtml = fetch_cached(f"{BASE}/recipes/{c['id']}", f"recipe_{c['id']}.html")
                 if not rhtml:
@@ -255,10 +289,12 @@ def crawl(dishes, per_dish: int, max_pages: int = 3):
                 done[rec["id"]] = rec
                 out.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 out.flush()
+                added.append(rec)
                 have += 1
-                print(f"   + {rec['id']} {rec['title']}", flush=True)
+                log(f"   + {rec['id']} {rec['title']}")
     out.close()
-    print(f"完成，共 {len(done)} 篇食譜 → {config.RAW_RECIPES}")
+    log(f"完成，新增 {len(added)} 篇，共 {len(done)} 篇食譜 → {config.RAW_RECIPES}")
+    return added
 
 
 def main():
@@ -267,7 +303,7 @@ def main():
     ap.add_argument("--per-dish", type=int, default=config.PER_DISH)
     args = ap.parse_args()
     dishes = [d for d in DISHES if not args.dish or d[0] == args.dish]
-    crawl(dishes, args.per_dish)
+    crawl(dishes, args.per_dish, log=lambda m: print(m, flush=True))
 
 
 if __name__ == "__main__":

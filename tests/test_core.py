@@ -200,3 +200,82 @@ def test_engine_fridge(engine):
     assert out["have"] == ["雞蛋", "蚵仔", "小白菜"] and out["unknown"] == ["不存在的東西xyz"]
     assert out["results"] and all(set(r["have"]) <= {"雞蛋", "蚵仔", "小白菜"} for r in out["results"])
     assert out["results"][0]["coverage"] >= out["results"][-1]["coverage"] - 0.5
+
+
+# ───────── 四個搜尋維度：料理方式／廚具／手邊食材／類型 ─────────
+@pytest.mark.parametrize("q,key,value", [
+    ("想吃炸的", "methods", ["炸"]), ("用蒸的比較健康", "methods", ["蒸"]),
+    ("用氣炸鍋做的點心", "equipment", ["氣炸鍋"]), ("只有電鍋，想吃飯", "owned_equipment", ["電鍋"]),
+    ("沒有烤箱，想吃甜點", "exclude_equipment", ["烤箱"]), ("只有電鍋，想吃飯", "categories", ["飯類"]),
+    ("想喝湯", "categories", ["湯羹"]), ("來點甜的", "categories", ["甜品"]),
+])
+def test_nlq_dimensions(q, key, value):
+    assert nlq.parse(q)["filters"].get(key) == value
+
+
+def test_nlq_dimensions_do_not_split_dish_names():
+    assert nlq.parse("牛肉麵")["filters"] == {}                      # 「麵」不是「想吃麵類」
+    assert "categories" not in nlq.parse("想吃麵線")["filters"]
+    assert "methods" not in nlq.parse("我有氣炸鍋和雞腿")["filters"]  # 氣炸鍋是廚具，不等於要油炸
+    assert "methods" not in nlq.parse("炸雞排怎麼做")["filters"]      # 料理名裡的「炸」不算指定料理方式
+    # 形容料理的句子不是在指定條件：不拿來做硬篩選
+    assert "methods" not in nlq.parse("切成小塊裹粉油炸、撒胡椒鹽的炸雞")["filters"]
+    assert "methods" not in nlq.parse("中藥材和豬肚一起燉的湯")["filters"]
+    assert "equipment" not in nlq.parse("放在蒸籠裡的小包子")["filters"]
+
+
+def test_nlq_have_ingredients():
+    p = nlq.parse("冰箱剩下豆腐跟絞肉，想吃辣的")
+    assert p["have"] == ["豆腐", "豬絞肉"] and p["filters"]["spicy"] is True
+    assert nlq.parse("外皮酥脆、裡面有蚵仔和雞蛋")["have"] == []        # 「裡面有」是描述料理，不是手邊食材
+    assert nlq.parse("我有雞蛋，不要香菜")["have"] == ["雞蛋"]
+
+
+def test_derive_equipment():
+    eq = preprocess.derive_equipment
+    assert eq("放入電鍋，外鍋一杯水蒸熟", ["蒸"]) == ["電鍋"]
+    assert eq("熱鍋後下蒜末爆香，放入高麗菜拌炒", ["炒"]) == ["平底鍋／炒鍋"]
+    assert eq("雞腿放進氣炸鍋 180 度氣炸 15 分鐘", ["炸"]) == ["氣炸鍋"]
+    assert eq("水滾後放入麵條煮熟", []) == ["湯鍋"]
+    assert eq("所有材料倒入杯中攪拌均勻", []) == []
+
+
+def test_owner_of_prefers_the_most_specific_dish():
+    assert crawl.owner_of("氣炸鍋炸雞翅") == "炸雞翅"                  # 不歸給「炸雞」
+    assert crawl.owner_of("古早味蚵仔煎") == "蚵仔煎"
+    assert crawl.owner_of("番茄義大利麵") is None
+
+
+def test_discover_only_accepts_dish_like_keywords():
+    from food import dishes, scheduler
+    raw = {str(i): {"keywords": ["青木瓜排骨湯", "金瓜炒米粉", "高麗菜", "簡單", "晚餐",
+                                 "大同電鍋", "悶燒鍋", "下午茶", "韓式煎餅"]} for i in range(5)}
+    n = len(dishes.DISHES)
+    try:
+        found = scheduler.discover(raw, limit=5)
+        # 金瓜炒米粉含有已知的「炒米粉」→ 本來就搜得到，不另外加；高麗菜是食材；簡單、晚餐不像料理名；
+        # 大同電鍋、悶燒鍋是廚具，下午茶是場合，韓式煎餅不是台灣料理
+        assert [d["name"] for d in found] == ["青木瓜排骨湯"] and found[0]["category"] == "湯羹"
+        assert dishes.DISH_CATEGORY["青木瓜排骨湯"] == "湯羹"
+    finally:                                                          # 不要讓測試污染料理清單
+        for d in dishes.DISHES[n:]:
+            dishes.DISH_NAMES.remove(d[0]); dishes.DISH_CATEGORY.pop(d[0]); dishes.DISH_ALIASES.pop(d[0])
+        del dishes.DISHES[n:]
+
+
+def test_engine_dimension_filters(engine):
+    res = engine.search("", k=30, filters={"methods": ["蒸"], "equipment": ["電鍋"]})
+    assert res["results"] and not res["relaxed"] and not res["scored"]
+    assert all("蒸" in x["recipe"]["tags"]["methods"] and "電鍋" in x["recipe"]["tags"]["equipment"] for x in res["results"])
+    res = engine.search("", k=30, filters={"owned_equipment": ["電鍋"], "exclude_equipment": ["電鍋"]})
+    assert all(set(x["recipe"]["tags"]["equipment"]) <= {"蒸籠／蒸鍋"} for x in res["results"])
+    res = engine.search("", k=60, filters={"owned_equipment": ["電鍋"]})       # 電鍋可以代替蒸籠
+    assert all(set(x["recipe"]["tags"]["equipment"]) <= {"電鍋", "蒸籠／蒸鍋"} for x in res["results"])
+
+
+def test_engine_have_ingredients_rank_by_coverage(engine):
+    res = engine.search("", k=10, filters={"have_ingredients": ["豆腐", "皮蛋", "不存在的東西xyz"]})
+    assert res["parsed"]["have"] == ["豆腐", "皮蛋"] and res["parsed"]["unknown_have"] == ["不存在的東西xyz"]
+    assert res["scored"] and all(x["have"] for x in res["results"])
+    assert set(res["results"][0]["have"]) == {"豆腐", "皮蛋"} and res["results"][0]["missing"] == []
+    assert any(c["channel"] == "have" for c in res["results"][0]["channels"])

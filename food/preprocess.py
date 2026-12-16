@@ -28,9 +28,45 @@ VEG_OK_PROCESSED = set()
 MEAT_TYPES = {"豬": "豬肉", "雞": "雞肉", "牛": "牛肉", "鴨": "鴨肉", "鵝": "鵝肉", "羊": "羊肉"}
 PORK_PROCESSED = {"香腸", "培根", "火腿", "貢丸", "肉鬆", "肉燥", "肉羹", "米血糕"}
 SPICY_CANON = {"辣椒", "辣油", "辣椒醬", "豆瓣醬", "辣椒粉", "花椒"}
-METHODS = [("炸", r"油炸|酥炸|炸至|炸到|下鍋炸|炸熟|炸酥|回炸|氣炸|油溫"), ("煎", r"煎"), ("炒", r"炒"),
-           ("蒸", r"蒸|電鍋"), ("滷", r"滷|燉|燜|焢|爌"), ("烤", r"烤"), ("湯", r"湯|羹|煮滾|熬"),
-           ("涼拌／冰", r"涼拌|冰鎮|冷藏|冰塊|冷凍")]
+# (名稱, 樣式, 步驟裡至少出現幾次才算；標題出現一次就算)
+# 「冷藏」「冷凍」多半是醃肉或保存的步驟，不代表成品是冷的；只有接著「凝固／定型／食用」才算
+_COLD = (r"涼拌|冰鎮|冰塊|冰涼|涼麵|涼皮|冰沙|刨冰|剉冰|冷泡|冷[藏凍](?:至|到)(?:凝固|定型|成形)"
+         r"|(?:冷[藏凍]|冰箱)[^。，,；;]{0,10}(?:凝固|定型|成形|食用|享用|更好吃|更美味|開動|即完成)"
+         r"|冰[過了]?[再後]?(?:吃|喝|食用|享用)")
+METHODS = [("炸", r"油炸|酥炸|炸至|炸到|下鍋炸|炸熟|炸酥|回炸|氣炸|油溫", 1), ("煎", r"煎", 1),
+           ("炒", r"炒(?!鍋)", 1), ("蒸", r"蒸|電鍋", 1), ("滷", r"滷|燉|燜|焢|爌", 1), ("烤", r"烤(?!肉醬|盤紙)", 1),
+           ("湯", r"湯(?![匙勺])|羹|煮滾|熬", 2), ("涼拌／冰", _COLD, 1)]
+
+
+# 廚具：先看步驟／標題有沒有明講，沒講的再由烹調法推（煎炒炸 → 平底鍋／炒鍋；滷、煮湯 → 湯鍋；蒸 → 蒸鍋）
+EQUIPMENT = ["平底鍋／炒鍋", "湯鍋", "電鍋", "蒸籠／蒸鍋", "烤箱", "氣炸鍋", "微波爐", "果汁機／調理機", "壓力鍋",
+             "攪拌機／打蛋器", "專用機器／模具"]
+_EQUIP_PAT = [
+    ("電鍋", r"電鍋|電子鍋|外鍋"), ("烤箱", r"烤箱|上火|下火|上下火"), ("氣炸鍋", r"氣炸"), ("微波爐", r"微波"),
+    ("果汁機／調理機", r"果汁機|調理機|料理機|食物處理機|攪拌棒|均質機"), ("壓力鍋", r"壓力鍋|快鍋|萬用鍋"),
+    ("蒸籠／蒸鍋", r"蒸籠|蒸鍋|蒸爐|水波爐"), ("平底鍋／炒鍋", r"平底鍋|炒鍋|不沾鍋|鍋鏟"),
+    ("湯鍋", r"湯鍋|燉鍋|鑄鐵鍋|砂鍋|深鍋"), ("攪拌機／打蛋器", r"攪拌機|打蛋器|麵包機"),
+    ("專用機器／模具", r"鬆餅機|雞蛋糕[機模]|章魚燒[烤機]|車輪餅[機模]|製麵機|刨冰機|烤盤機"),
+]
+
+
+_PAN = r"煎|炒|油炸|酥炸|炸至|炸到|下鍋炸|炸熟|回炸|油溫|熱鍋|起油鍋|爆香"
+_POT = r"煮滾|煮熟|水煮|煮至|煮到|煮開|煮軟|熬|滷|燉|汆燙|川燙|燙熟|滾水|水滾|煮\s*\d+\s*分"
+_STOVE = r"滾水|水滾|汆燙|川燙|燙熟|煮滾|煮開"
+
+
+def derive_equipment(text: str, methods: list[str]) -> list[str]:
+    """推出來的是「至少需要」的廚具；步驟寫得很簡略的食譜可能漏掉。"""
+    eq = {name for name, pat in _EQUIP_PAT if re.search(pat, text)}
+    if re.search(_PAN, text.replace("氣炸", "")):
+        eq.add("平底鍋／炒鍋")
+    if not eq & {"壓力鍋", "湯鍋"} and re.search(_STOVE if "電鍋" in eq else _POT, text):
+        eq.add("湯鍋")
+    if "蒸" in text and not eq & {"電鍋", "蒸籠／蒸鍋"}:
+        eq.add("蒸籠／蒸鍋")
+    if "烤" in methods and not eq & {"烤箱", "氣炸鍋"}:
+        eq.add("烤箱")
+    return [e for e in EQUIPMENT if e in eq]
 
 
 def clean_text(s: str) -> str:
@@ -117,10 +153,12 @@ def derive(rec: dict, est: dict) -> dict:
         vegetarian = True
     text = title + " " + " ".join(rec["steps"])
     methods = []
-    for name, pat in METHODS:
-        n = len(re.findall(pat, text))
-        if n and (n >= 2 or re.search(pat, title)):
+    for name, pat, need in METHODS:
+        if len(re.findall(pat, text)) >= need or re.search(pat, title):
             methods.append(name)
+    # 甜品與飲料提到冷藏／冰時，成品通常就是冰的（布丁、奶酪、冷泡茶）；鹹食的冷藏多半只是醃或保存
+    if "涼拌／冰" not in methods and rec.get("category") in ("甜品", "飲料") and re.search(r"冷藏|冰(?!糖|箱冷凍)", text):
+        methods.append("涼拌／冰")
     return {
         "ingredients": sorted(canon_grams),
         "core_ingredients": core,
@@ -131,6 +169,7 @@ def derive(rec: dict, est: dict) -> dict:
             "dairy": any(kinds[c] == "dairy" for c in canon_grams),
             "spicy": bool(SPICY_CANON & set(canon_grams)) or bool(re.search(r"麻辣|香辣|辣味|川味", title)),
             "methods": methods,
+            "equipment": derive_equipment(text, methods),
         },
     }
 
@@ -147,53 +186,76 @@ def clip_texts(r: dict) -> list[str]:
     return texts
 
 
-def run():
+def process(rec: dict, seen_img: set, dropped: dict) -> dict | None:
+    """一筆爬蟲紀錄 → 資料庫的一筆；不合格回傳 None。"""
+    rec = json.loads(json.dumps(rec))                      # 不要改到呼叫端的物件
+    rec["title"] = clean_title(rec["title"])
+    rec["description"] = clean_description(rec.get("description", ""))
+    rec["steps"] = [t for t in (clean_text(s) for s in rec["steps"]) if t]
+    for g in rec["ingredient_groups"]:
+        g["group"] = clean_text(g.get("group", ""))
+        for it in g["items"]:
+            it["name"] = clean_text(it["name"])
+            it["amount"] = clean_text(it.get("amount", ""))
+    if not rec["title"] or not rec["steps"]:
+        dropped["empty"] += 1
+        return None
+    img = process_image(rec["id"])
+    if not img:
+        dropped["image"] += 1
+        return None
+    w, h, digest = img
+    if digest in seen_img:
+        dropped["duplicate"] += 1
+        return None
+    seen_img.add(digest)
+    est = nutrition.estimate(rec)
+    r = {
+        "id": rec["id"], "url": rec["url"], "title": rec["title"], "author": rec.get("author", ""),
+        "source": "愛料理 iCook", "dish": rec["dish"], "category": rec["category"],
+        "description": rec["description"], "keywords": rec.get("keywords", []),
+        "servings": est["servings"], "servings_estimated": est["servings_estimated"],
+        "time_min": rec.get("time_min"), "time_estimated": False,
+        "ingredient_groups": rec["ingredient_groups"], "steps": rec["steps"],
+        "image": f"{rec['id']}.jpg", "image_w": w, "image_h": h, "image_digest": digest,
+        "nutrition": est,
+    }
+    if not r["time_min"]:
+        m = re.search(r"(\d+)\s*分鐘", r["title"])     # 標題自己寫了「30分鐘上桌」
+        t = int(m.group(1)) if m else estimate_time(rec["steps"])
+        if t:
+            r["time_min"], r["time_estimated"] = t, True
+    r.update(derive(rec, est))
+    r["clip_texts"] = clip_texts(r)
+    return r
+
+
+def run(incremental: bool = False, write: bool = True, log=print) -> list[dict]:
+    """incremental：保留 recipes.json 既有的紀錄，只處理新爬到的（伺服器背景更新用）。"""
     raw = [json.loads(l) for l in config.RAW_RECIPES.read_text(encoding="utf-8").split("\n") if l.strip()]
     out, seen_img, dropped = [], set(), {"image": 0, "duplicate": 0, "empty": 0}
+    known: set[str] = set()
+    if incremental and config.RECIPES.exists():
+        out = json.loads(config.RECIPES.read_text(encoding="utf-8"))
+        known = {r["id"] for r in out}
+        seen_img = {r.get("image_digest") for r in out if r.get("image_digest")}
     for rec in raw:
-        rec["title"] = clean_title(rec["title"])
-        rec["description"] = clean_description(rec.get("description", ""))
-        rec["steps"] = [t for t in (clean_text(s) for s in rec["steps"]) if t]
-        for g in rec["ingredient_groups"]:
-            g["group"] = clean_text(g.get("group", ""))
-            for it in g["items"]:
-                it["name"] = clean_text(it["name"])
-                it["amount"] = clean_text(it.get("amount", ""))
-        if not rec["title"] or not rec["steps"]:
-            dropped["empty"] += 1
+        if rec["id"] in known:
             continue
-        img = process_image(rec["id"])
-        if not img:
-            dropped["image"] += 1
-            continue
-        w, h, digest = img
-        if digest in seen_img:
-            dropped["duplicate"] += 1
-            continue
-        seen_img.add(digest)
-        est = nutrition.estimate(rec)
-        r = {
-            "id": rec["id"], "url": rec["url"], "title": rec["title"], "author": rec.get("author", ""),
-            "source": "愛料理 iCook", "dish": rec["dish"], "category": rec["category"],
-            "description": rec["description"], "keywords": rec.get("keywords", []),
-            "servings": est["servings"], "servings_estimated": est["servings_estimated"],
-            "time_min": rec.get("time_min"), "time_estimated": False,
-            "ingredient_groups": rec["ingredient_groups"], "steps": rec["steps"],
-            "image": f"{rec['id']}.jpg", "image_w": w, "image_h": h,
-            "nutrition": est,
-        }
-        if not r["time_min"]:
-            m = re.search(r"(\d+)\s*分鐘", r["title"])     # 標題自己寫了「30分鐘上桌」
-            t = int(m.group(1)) if m else estimate_time(rec["steps"])
-            if t:
-                r["time_min"], r["time_estimated"] = t, True
-        r.update(derive(rec, est))
-        r["clip_texts"] = clip_texts(r)
-        out.append(r)
-    config.RECIPES.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-    print(f"輸入 {len(raw)} 篇 → 保留 {len(out)} 篇；剔除 {dropped}")
-    print(f"→ {config.RECIPES}")
+        known.add(rec["id"])
+        r = process(rec, seen_img, dropped)
+        if r:
+            out.append(r)
+    if write:
+        save(out)
+    log(f"輸入 {len(raw)} 篇 → 資料庫 {len(out)} 篇；這次剔除 {dropped}")
     return out
+
+
+def save(recipes: list[dict]) -> None:
+    tmp = config.RECIPES.with_suffix(".tmp")
+    tmp.write_text(json.dumps(recipes, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(config.RECIPES)
 
 
 if __name__ == "__main__":

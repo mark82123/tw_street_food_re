@@ -9,3 +9,5 @@ data/tfda/tfda_nutrition.csv
 data/crawl.log
 # 爬蟲的原始輸出不放進版本庫；recipes.json（處理後的資料庫）有收錄，食譜內容屬於原作者與愛料理
 data/recipes_raw.jsonl
+# 背景爬蟲的執行狀態
+data/crawler_state.json

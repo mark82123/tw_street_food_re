@@ -18,4 +18,14 @@ CLIP_MODEL = os.environ.get("FOOD_CLIP_MODEL", "OFA-Sys/chinese-clip-vit-large-p
 
 USER_AGENT = "TWStreetFoodExplorer/1.0 (university course project; polite crawler)"
 CRAWL_DELAY = 1.2          # 每次請求間隔（秒）
-PER_DISH = 10              # 每種小吃最多收錄幾篇食譜
+PER_DISH = 10              # 每種小吃最多收錄幾篇食譜（手動執行 food.crawl 時）
+DISHES_EXTRA = DATA / "dishes_extra.json"      # 自動探索到的新料理
+CRAWLER_STATE = DATA / "crawler_state.json"    # 自動更新的狀態（上次執行時間、紀錄）
+
+# 伺服器背景自動更新（food/scheduler.py）
+AUTO_CRAWL = os.environ.get("FOOD_AUTO_CRAWL", "1") != "0"
+AUTO_INTERVAL_H = float(os.environ.get("FOOD_CRAWL_INTERVAL_H", 24))     # 每隔幾小時跑一輪
+AUTO_MAX_NEW = int(os.environ.get("FOOD_CRAWL_MAX_NEW", 200))            # 每輪最多新增幾篇食譜
+AUTO_PER_DISH = int(os.environ.get("FOOD_CRAWL_PER_DISH", 30))           # 每種料理的收錄上限
+AUTO_DISCOVER = int(os.environ.get("FOOD_CRAWL_DISCOVER", 5))            # 每輪最多自動加入幾種新料理
+SEARCH_TTL_DAYS = 7        # 搜尋結果頁的快取多久後重新抓（才看得到新發表的食譜）

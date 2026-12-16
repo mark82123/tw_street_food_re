@@ -30,11 +30,49 @@ def _num(s: str) -> float | None:
 _NUMPAT = r"(\d+(?:\.\d+)?|[一二兩两三四五六七八九十半]+)"
 _NEG = r"(?:不要有|不要加|不要放|不要|不含|不加|不放|沒有|不吃|不能吃|不想吃|別加|避免|無|免|去掉|排除|過敏)"
 _NEG_SCOPE = _NEG + r"[^,，。；;\s的且但而]{1,8}(?:[、和及跟或][^,，。；;\s的且但而]{1,6})*"
-_CATEGORY_WORDS = {      # 只收明確的類別詞；「點心」「炸的」這種模糊說法交給語意比對，不做硬篩選
-    "湯羹": r"湯品|羹湯|湯類|想喝湯", "甜品": r"甜點|甜品|冰品", "飲料": r"飲料|飲品|手搖",
+_END = r"(?=$|[\s,，。、;；!！?？的或和跟及類])"
+_WANT = r"(?:想吃|想喝|想要|想來|來點|來個|來碗|來杯|吃點|吃個|喝點|喝個|要吃|要喝|想找|推薦)(?:一?[點些個道碗份杯盤])?"
+# 「想吃的類型」：明確的類別詞直接算；「麵」「飯」「湯」這種單字要接在「想吃」之後才算，避免把料理名拆開
+_CATEGORY_WORDS = {
+    "飯類": r"飯類|飯食|" + _WANT + r"(?:飯|粥)" + _END,
+    "麵類": r"麵類|麵食|" + _WANT + r"麵" + _END,
+    "湯羹": r"湯品|羹湯|湯類|想喝湯|湯湯水水|" + _WANT + r"(?:湯|羹)" + _END,
+    "煎餅": r"餅類|煎餅類|" + _WANT + r"餅" + _END,
+    "炸物": r"炸物類|" + _WANT + r"炸物",
+    "包點": r"包點|包子類|麵點|" + _WANT + r"(?:包子|餃子)" + _END,
+    "滷味小菜": r"小菜|下酒菜|配菜|涼拌菜|" + _WANT + r"滷味",
+    "熱炒": r"熱炒|快炒|家常菜|下飯菜|配飯的菜",
+    "鍋物": r"鍋物|火鍋類|" + _WANT + r"(?:火)?鍋" + _END,
+    "甜品": r"甜點|甜品|冰品|甜食|甜湯|" + _WANT + r"甜的",
+    "飲料": r"飲料|飲品|手搖|" + _WANT + r"喝的|解渴",
 }
-_METHOD_WORDS = {"炸": r"炸", "煎": r"煎的|用煎|香煎", "炒": r"炒的|快炒|熱炒", "蒸": r"蒸的|清蒸|電鍋",
+# 否定用（「不要炸的」「不要湯」）：寬鬆比對
+_METHOD_WORDS = {"炸": r"炸", "煎": r"煎的|用煎|香煎", "炒": r"炒的|快炒|熱炒", "蒸": r"蒸的|清蒸",
                  "滷": r"滷的|紅燒|燉", "烤": r"烤的|燒烤|烘烤", "湯": r"湯|羹", "涼拌／冰": r"涼拌|冰涼|消暑|冰的"}
+# 指定用：要有「想吃／想用／用…的」這種意圖，或整句就只有這個詞。描述料理外觀的句子
+# （「裹粉油炸」「一起燉的湯」）不算——那是在形容料理，交給語意比對，不拿來做硬篩選。
+_METHOD_WANT = {"炸": r"炸|油炸|酥炸", "煎": r"煎|香煎|乾煎", "炒": r"炒|快炒|熱炒", "蒸": r"蒸|清蒸",
+                "滷": r"滷|燉|紅燒|燉煮", "烤": r"烤|燒烤|烘烤|炭烤", "湯": r"煮湯|湯湯水水",
+                "涼拌／冰": r"涼拌|冰|涼|冰涼|消暑"}
+_INTENT = r"(?:想吃|想喝|想要|想用|想來|要吃|要用|喜歡吃?|偏好|來點|改?用)\s*(?:點|些)?"
+_BARE_TAIL = r"的?(?:東西|料理|食物|小吃|菜|點心)?"
+
+
+def _wanted(pat: str, q: str, bare_only_with_de: bool = True) -> bool:
+    """q 是否在「指定」pat：有意圖詞帶著（想吃炸的、用蒸的），或整句就是它（炸的、清蒸）。"""
+    if re.search(_INTENT + r"(?:" + pat + r")(?:的|類|$|[\s,，。、;；!！?？])", q):
+        return True
+    return bool(re.fullmatch(r"(?:" + pat + r")" + _BARE_TAIL, q.strip(" 。.!！?？")))
+
+
+_EQUIP_WORDS = {"平底鍋／炒鍋": r"平底鍋|炒鍋|不沾鍋|炒菜鍋", "湯鍋": r"湯鍋|燉鍋|鑄鐵鍋|砂鍋", "電鍋": r"電鍋|電子鍋",
+                "蒸籠／蒸鍋": r"蒸籠|蒸鍋|蒸爐", "烤箱": r"小?烤箱", "氣炸鍋": r"氣炸鍋|氣炸", "微波爐": r"微波爐|微波",
+                "果汁機／調理機": r"果汁機|調理機|料理機", "壓力鍋": r"壓力鍋|快鍋|萬用鍋",
+                "攪拌機／打蛋器": r"攪拌機|打蛋器", "專用機器／模具": r"鬆餅機|章魚燒機|雞蛋糕機"}
+_EQUIP_NEG = r"(?:沒有|沒|不用|不想用|不要用|不使用|不需要用?|不必用?|免用?|無)\s*(?:到|開)?"
+# 「我有／冰箱裡有…」之後、到這個子句結束為止提到的食材，視為「手邊有的食材」
+_HAVE = r"(?:我家?裡?有|家裡有|冰箱[裡里內]?(?:面)?(?:只有|還有|有|剩下?)|手邊有|只剩下?|剩下|還有|現有)"
+_HAVE_SCOPE = _HAVE + r"[^,，。；;!！?？想]*"
 _MEAT_WORDS = {"豬肉": r"豬肉|豬", "雞肉": r"雞肉|雞", "牛肉": r"牛肉|牛", "鴨肉": r"鴨肉|鴨", "羊肉": r"羊肉|羊",
                "鵝肉": r"鵝肉|鵝"}
 # 查詢裡出現也不當成「指定食材」的字（太泛或是料理名的一部分）
@@ -125,10 +163,35 @@ def parse(query: str) -> dict:
             f.setdefault("exclude_methods", []).append(meth)
     if f.get("exclude_methods"):
         notes.append("不要：" + "、".join(f["exclude_methods"]))
+    for meth, pat in _METHOD_WANT.items():
+        if meth in f.get("exclude_methods", []):
+            continue
+        if _wanted(pat, q) or (meth == "涼拌／冰" and re.search(r"消暑|涼拌菜", q)):
+            f.setdefault("methods", []).append(meth)
+    if f.get("methods"):
+        notes.append("料理方式：" + "、".join(f["methods"]))
+
+    # ── 廚具：「用氣炸鍋」→ 要用到；「只有電鍋」→ 只用這些做得出來；「沒有烤箱」→ 不能用到 ──
+    only = re.search(r"只有([^,，。；;!！?？]*)", q)
+    for eq, pat in _EQUIP_WORDS.items():
+        if re.search(_EQUIP_NEG + r"(?:" + pat + ")", q):
+            f.setdefault("exclude_equipment", []).append(eq)
+        elif only and re.search(pat, only.group(1)):
+            f.setdefault("owned_equipment", []).append(eq)
+        elif re.search(r"(?:用|有|拿|靠)[^,，。；;]{0,8}?(?:" + pat + ")", q) or \
+                re.fullmatch(r"(?:" + pat + r")(?:料理|食譜|做的)?", q.strip(" 。.!！?？")):
+            f.setdefault("equipment", []).append(eq)
+    if f.get("equipment"):
+        notes.append("用到廚具：" + "、".join(f["equipment"]))
+    if f.get("owned_equipment"):
+        notes.append("只用這些廚具就能做：" + "、".join(f["owned_equipment"]))
+    if f.get("exclude_equipment"):
+        notes.append("不用：" + "、".join(f["exclude_equipment"]))
 
     # ── 食材：指定／排除 ──
     d = nutrition.db()
-    include, exclude = [], []
+    include, exclude, have = [], [], []
+    have_spans = [(m.start(), m.end()) for m in re.finditer(_HAVE_SCOPE, q)]
     neg_spans = [(m.start(), m.end()) for m in re.finditer(_NEG_SCOPE, q)]     # 否定只管到「的」或標點為止
     found: dict[str, tuple[int, int]] = {}
     for names in DISH_ALIASES.values():             # 料理名裡的字不是「指定食材」（牛肉麵 ≠ 要牛肉）
@@ -152,14 +215,20 @@ def parse(query: str) -> dict:
             continue
         negated = any(ns <= s < ne for ns, ne in neg_spans)
         (exclude if negated else include).append(canon)
+        if not negated and any(hs <= s < he for hs, he in have_spans):
+            have.append(canon)
     # 肉種泛稱（「有雞肉」）已由食材表涵蓋；「海鮮」「肉」這類泛稱交給標籤
     include = list(dict.fromkeys(include))
     exclude = list(dict.fromkeys(exclude))
     include = [c for c in include if c not in exclude]
+    have = [c for c in dict.fromkeys(have) if c not in exclude]
+    if have:
+        notes.append("手邊有：" + "、".join(have))
     if exclude:
         f["exclude_ingredients"] = exclude
         notes.append("不含：" + "、".join(dict.fromkeys(family(c) for c in exclude)))
-    return {"filters": f, "notes": notes, "ingredients": include, "exclude": exclude, "residual": residual(q)}
+    return {"filters": f, "notes": notes, "ingredients": include, "exclude": exclude, "have": have,
+            "residual": residual(q)}
 
 
 # 已經變成結構化條件的字眼，以及沒有檢索價值的口語填充字 → 不再拿去做語意／關鍵字比對
@@ -169,7 +238,7 @@ _CONSUMED = [
     r"半小時(?:以內|內)?", r"(?:適合|給)?" + _NUMPAT + r"\s*(?:個人|人份|人吃|人食用|位)(?:吃|享用|食用)?",
     r"(?:不超過|低於|少於|小於)?\s*" + _NUMPAT + r"\s*(?:大卡|卡路里|kcal|卡)(?:以內|以下|之內|內)?",
     r"熱量(?:不要|不能|別|不)?(?:太|過|很|較)?(?:高|低)(?:一點|一些)?", r"低卡|低熱量|減肥|減脂|瘦身|無負擔|高蛋白|低脂|低醣|低碳|減醣|增肌",
-    _NEG_SCOPE, r"不辣|怕辣",
+    _NEG_SCOPE, r"不辣|怕辣", _EQUIP_NEG + r"\S{0,4}?(?:鍋|箱|爐|機|籠)", _HAVE, r"只有|我有|家裡|冰箱|廚具",
     r"我想要?找?|想找|想吃|想要|希望|請問|有沒有|有什麼|推薦|幫我找?|找|一道|一種|一些|的?料理|的?食譜|的?小吃|台灣|臺灣|台式|"
     r"適合|而且|並且|且|以及|或是|可以|能夠|含有|使用|製作|時間|做法|作法|的東西|什麼|哪些|怎麼做|好吃的?",
 ]

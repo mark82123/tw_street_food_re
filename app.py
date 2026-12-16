@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Part 6 — Interactive Search Interface：台灣小吃多模態搜尋系統的 Web 伺服器。
 
-    python app.py [--host 127.0.0.1] [--port 8000] [--model OFA-Sys/chinese-clip-vit-large-patch14]
+    python app.py [--host 127.0.0.1] [--port 8000] [--model …] [--no-auto-crawl]
+
+啟動後背景會定期自動蒐集新食譜並更新資料庫（food/scheduler.py；FOOD_AUTO_CRAWL=0 或 --no-auto-crawl 可關閉）。
 
 Endpoints
     GET  /                         單頁介面（static/index.html）
@@ -9,11 +11,14 @@ Endpoints
     POST /api/search               multipart：q（文字）、image（檔案）、alpha、k、filters（JSON）、
                                    auto_parse、fusion（zscore|rrf）、weights（JSON）
                                    → 文字搜尋／以圖搜尋／混合搜尋，附每筆結果的解釋
+                                   filters 的四個維度：methods（料理方式）、equipment／owned_equipment／
+                                   exclude_equipment（廚具）、have_ingredients（手邊食材）、categories（類型）
     GET  /api/recipe/{id}          食譜完整資料（食材、步驟、營養估算明細）
     GET  /api/similar/{id}         外觀相似的料理（?other=1 只看不同種類）
     POST /api/fridge               JSON {ingredients: [...], filters: {...}} → 冰箱食材推薦
     GET  /api/parse?q=             只做自然語言條件解析
-    GET  /api/eval                 離線評估結果（python -m food.evaluate 產生）
+    GET  /api/crawler              背景自動更新的狀態
+    POST /api/crawler/run          立刻跑一輪自動更新
     GET  /images/{id}.jpg          食譜照片
 """
 from __future__ import annotations
@@ -24,11 +29,12 @@ import json
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from food import config, nlq
+from food.scheduler import AutoCrawler
 from food.search import DEFAULT_WEIGHTS, Engine
 
 STATE: dict = {}
@@ -38,7 +44,17 @@ MAX_UPLOAD = 12 * 1024 * 1024
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     STATE["engine"] = Engine(STATE.get("model"))
+
+    def swap(_recipes):
+        # 資料庫更新後：用同一個已載入的模型建新引擎，再一次換上（進行中的查詢繼續用舊的）
+        STATE["engine"] = Engine(STATE.get("model"), encoder=STATE["engine"].encoder)
+
+    STATE["crawler"] = AutoCrawler(get_encoder=lambda: STATE["engine"].encoder, on_update=swap,
+                                   model=STATE.get("model"))
+    if STATE.get("auto_crawl", config.AUTO_CRAWL):
+        STATE["crawler"].start()
     yield
+    STATE["crawler"].stop()
 
 
 app = FastAPI(title="Taiwanese Street Food Explorer", lifespan=lifespan)
@@ -126,12 +142,14 @@ def parse(q: str = ""):
     return nlq.parse(q)
 
 
-@app.get("/api/eval")
-def evaluation():
-    p = config.DATA / "eval" / "results.json"
-    if not p.exists():
-        return JSONResponse({"available": False})
-    return json.loads(p.read_text(encoding="utf-8")) | {"available": True}
+@app.get("/api/crawler")
+def crawler_status():
+    return STATE["crawler"].status() | {"n_recipes": engine().n}
+
+
+@app.post("/api/crawler/run")
+def crawler_run():
+    return {"started": STATE["crawler"].trigger()}
 
 
 if __name__ == "__main__":
@@ -140,6 +158,9 @@ if __name__ == "__main__":
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--model", default=None, help="CLIP 模型（預設 config.CLIP_MODEL）")
+    ap.add_argument("--no-auto-crawl", action="store_true", help="不要在背景定期蒐集新食譜")
     args = ap.parse_args()
     STATE["model"] = args.model
+    if args.no_auto_crawl:
+        STATE["auto_crawl"] = False
     uvicorn.run(app, host=args.host, port=args.port)

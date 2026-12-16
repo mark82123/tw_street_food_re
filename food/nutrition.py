@@ -16,7 +16,6 @@ import sys
 import unicodedata
 from functools import lru_cache
 
-from . import config
 from .ingredients import (DENSITY, DENSITY_OVERRIDE, INGREDIENTS, MANUAL, PIECE,
                           SUFFIX_FALLBACK, UNIT_DEFAULT, VAGUE_GRAMS)
 

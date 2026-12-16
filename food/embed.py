@@ -89,11 +89,25 @@ def emb_dir(model: str | None = None) -> Path:
     return config.EMB_DIR / slug(model or config.CLIP_MODEL)
 
 
-def build(model: str | None = None, recipes: list[dict] | None = None) -> Path:
+def build(model: str | None = None, recipes: list[dict] | None = None, encoder: ClipEncoder | None = None,
+          incremental: bool = False, log=print) -> Path:
+    """incremental：已有向量的食譜（依 id）直接沿用，只編碼新增的；encoder 可傳入已載入的模型。"""
     model = model or config.CLIP_MODEL
-    recipes = recipes or json.loads(config.RECIPES.read_text(encoding="utf-8"))
-    enc = ClipEncoder(model)
-    print(f"模型 {model}（{enc.backend}, {enc.device}）；{len(recipes)} 篇食譜")
+    full = recipes or json.loads(config.RECIPES.read_text(encoding="utf-8"))
+    d = emb_dir(model)
+    old = None
+    if incremental and (d / "meta.json").exists():
+        ids = json.loads((d / "meta.json").read_text())["ids"]
+        old = ({i: k for k, i in enumerate(ids)},
+               [np.load(d / f) for f in ("image.npy", "text.npy", "title.npy")])
+    recipes = [r for r in full if not old or r["id"] not in old[0]]
+    if old and not recipes and [r["id"] for r in full] == list(old[0]):
+        return d
+    enc = encoder or ClipEncoder(model)
+    log(f"模型 {model}（{enc.backend}, {enc.device}）；編碼 {len(recipes)}／{len(full)} 篇食譜")
+    if not recipes:
+        img = txt = title = np.zeros((0, old[1][0].shape[1]), dtype=np.float32)
+        return _save(d, model, full, old, [], img, txt, title, log)
     img = enc.encode_images([config.IMG_DIR / r["image"] for r in recipes])
     # 每篇食譜有多句短文字 → 各自編碼後取平均再正規化
     flat, owner = [], []
@@ -106,18 +120,28 @@ def build(model: str | None = None, recipes: list[dict] | None = None) -> Path:
     np.add.at(txt, np.array(owner), tfeat)
     txt /= np.linalg.norm(txt, axis=1, keepdims=True) + 1e-9
     title = enc.encode_texts([r["title"] for r in recipes])
-    d = emb_dir(model)
+    return _save(d, model, full, old, recipes, img, txt, title, log)
+
+
+def _save(d, model, full, old, new, img, txt, title, log) -> Path:
+    """把新算的向量和沿用的舊向量依 full 的順序排好後存檔。"""
+    new_at = {r["id"]: k for k, r in enumerate(new)}
+    mats = []
+    for m, fresh in enumerate((img, txt, title)):
+        rows = [fresh[new_at[r["id"]]] if r["id"] in new_at else old[1][m][old[0][r["id"]]] for r in full]
+        mats.append(np.stack(rows).astype(np.float32))
     d.mkdir(parents=True, exist_ok=True)
-    np.save(d / "image.npy", img.astype(np.float32))
-    np.save(d / "text.npy", txt.astype(np.float32))
-    np.save(d / "title.npy", title.astype(np.float32))
-    (d / "meta.json").write_text(json.dumps({"model": model, "dim": int(img.shape[1]),
-                                             "ids": [r["id"] for r in recipes]}, ensure_ascii=False))
-    print(f"image {img.shape}、text {txt.shape} → {d}")
+    for f, mat in zip(("image.npy", "text.npy", "title.npy"), mats):
+        np.save(d / f, mat)
+    (d / "meta.json").write_text(json.dumps({"model": model, "dim": int(mats[0].shape[1]),
+                                             "ids": [r["id"] for r in full]}, ensure_ascii=False))
+    log(f"image {mats[0].shape}、text {mats[1].shape} → {d}")
     return d
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=None)
-    build(ap.parse_args().model)
+    ap.add_argument("--incremental", action="store_true", help="沿用已有的向量，只編碼新增的食譜")
+    a = ap.parse_args()
+    build(a.model, incremental=a.incremental)

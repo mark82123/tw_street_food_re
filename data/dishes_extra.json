@@ -1,0 +1,22 @@
+[
+ {
+  "name": "糯米飯",
+  "category": "飯類",
+  "seen_in": 5
+ },
+ {
+  "name": "蕎麥麵",
+  "category": "麵類",
+  "seen_in": 5
+ },
+ {
+  "name": "花生仁湯",
+  "category": "湯羹",
+  "seen_in": 4
+ },
+ {
+  "name": "牛肉湯",
+  "category": "湯羹",
+  "seen_in": 4
+ }
+]
